@@ -324,8 +324,9 @@ void itlmt7925::rxParseFrame(const uint8_t *p, uint32_t len)
 
         rxBeacons++;
         if (ch < sizeof(chHist)) chHist[ch]++;
-        m3Capture(p + off, len - off, ssid, ch);
-        apSeen(p, len, off, ssid, ch);
+        int8_t rssi = rxRssi(p, len, off);
+        m3Capture(p + off, len - off, ssid, ch, rssi);
+        apSeen(p, len, off, ssid, ch, rssi);
         return;
     }
     // Phase 3 RX probe (docs/ROADMAP-AWDL.md): management Action frames heard during the ROC window on the social channel.

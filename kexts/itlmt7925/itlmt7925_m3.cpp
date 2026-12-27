@@ -60,13 +60,25 @@ void itlmt7925::m3Publish(const char *stage)
     if ((sl >= 4 && !strcmp(stage + sl - 4, "fail")) || !strcmp(stage, "nocred")) evLog("connect failed: %s (lvl %u)", stage, lvl);
 }
 
-// Called by rxParseFrame for every beacon / probe response. `frame` points at the 802.11 header.
-void itlmt7925::m3Capture(const uint8_t *frame, uint32_t len, const char *ssid, uint8_t ch)
+// Score an AP candidate (higher is better): prefer 5 GHz (+15 dB bonus) while always picking the strongest RSSI within a band.
+static inline int m3ApScore(uint8_t ch, int8_t rssi)
 {
-    if (!m3On || !m3ssid[0] || len < 36 || strcmp(ssid, m3ssid) != 0) return;
-    // prefer 5 GHz; otherwise keep the first one seen
-    if (tgtFound && !(ch > 14 && tgtCh <= 14)) return;
+    return (rssi < 0 ? (int)rssi : -100) + (ch > 14 ? 15 : 0);
+}
+
+// Called by rxParseFrame for every beacon / probe response. `frame` points at the 802.11 header.
+void itlmt7925::m3Capture(const uint8_t *frame, uint32_t len, const char *ssid, uint8_t ch, int8_t rssi)
+{
+    if (!m3On || !m3Capturing || m3linkUp || !m3ssid[0] || len < 36 || strcmp(ssid, m3ssid) != 0) return;
+    if (tgtFound) {
+        if (memcmp(tgtBssid, frame + 16, 6) == 0) {
+            if (rssi < 0 && (!tgtCapRssi || rssi > tgtCapRssi)) tgtCapRssi = rssi;
+            return;
+        }
+        if (m3ApScore(ch, rssi) <= m3ApScore(tgtCh, tgtCapRssi)) return;
+    }
     tgtFound = true;
+    tgtCapRssi = rssi < 0 ? rssi : 0;
     memcpy(tgtBssid, frame + 16, 6);
     tgtCh = ch;
     tgtBcnInt = (uint16_t)(frame[32] | (frame[33] << 8));
@@ -1770,10 +1782,42 @@ int itlmt7925::m3Run1()
             int i = order[k];
             strlcpy(m3ssid, nets[i].ssid, sizeof(m3ssid));
             tgtFound = false;
+            tgtCapRssi = 0;
+            m3Capturing = true;
             m3log("scan #%d for net%d (directed)", attempt, i + 1);
             m2Scan(m3ssid);
             for (int w = 0; w < 5 && !tgtFound; w++) { rxDataPoll(); IOSleep(100); }
+            m3Capturing = false;
             if (tgtFound) sel = i;
+        }
+    }
+    if (sel >= 0) {
+        // If a fresh entry in aps[] for the same SSID is noticeably stronger (e.g. missed the directed dwell), promote it.
+        const uint32_t now = nowMs();
+        int bestScore = m3ApScore(tgtCh, tgtCapRssi);
+        int bestIdx = -1;
+        for (int j = 0; j < nAps; j++) {
+            const itl_ap &a = aps[j];
+            if (strcmp(a.ssid, nets[sel].ssid) != 0 || !a.ieLen || a.rssi >= 0) continue;
+            if (now - a.seenMs > 15000) continue;
+            if ((a.cap & 0x10) != (tgtCap & 0x10)) continue;
+            if (!memcmp(a.bssid, tgtBssid, 6)) continue;
+            int sc = m3ApScore(a.ch, a.rssi);
+            if (sc > bestScore + 6) {
+                bestScore = sc;
+                bestIdx = j;
+            }
+        }
+        if (bestIdx >= 0) {
+            const itl_ap &a = aps[bestIdx];
+            memcpy(tgtBssid, a.bssid, 6);
+            tgtCh = a.ch;
+            tgtCap = a.cap;
+            tgtBcnInt = a.bcnInt;
+            tgtIeLen = a.ieLen < sizeof(tgtIe) ? a.ieLen : (uint32_t)sizeof(tgtIe);
+            memcpy(tgtIe, a.ie, tgtIeLen);
+            tgtCapRssi = a.rssi;
+            m3log("promoted stronger cached AP %02x:%02x:%02x ch=%u rssi=%d", tgtBssid[3], tgtBssid[4], tgtBssid[5], tgtCh, tgtCapRssi);
         }
     }
     m3Publish("scan");
@@ -1782,8 +1826,8 @@ int itlmt7925::m3Run1()
     strlcpy(m3psk, nets[sel].psk, sizeof(m3psk));
     // candNets stays: the fall-back ladder in m3Run() calls this again for the next level; m3Supervise() wipes it afterwards
     m3log("selected net%d ssid len=%u", sel + 1, (unsigned)strlen(m3ssid));
-    m3log("target %02x:%02x:%02x:%02x:%02x:%02x ch=%u cap=%04x bi=%u ies=%u", tgtBssid[0], tgtBssid[1], tgtBssid[2],
-          tgtBssid[3], tgtBssid[4], tgtBssid[5], tgtCh, tgtCap, tgtBcnInt, tgtIeLen);
+    m3log("target %02x:%02x:%02x:%02x:%02x:%02x ch=%u rssi=%d cap=%04x bi=%u ies=%u", tgtBssid[0], tgtBssid[1], tgtBssid[2],
+          tgtBssid[3], tgtBssid[4], tgtBssid[5], tgtCh, tgtCapRssi, tgtCap, tgtBcnInt, tgtIeLen);
 
     // A level given up on 2.4 GHz says nothing about 5 GHz (and the other way round): another band starts from the top again.
     if (m3fast && capBand && capBand != (tgtCh <= 14 ? 1 : 2)) {
@@ -2641,7 +2685,7 @@ void itlmt7925::m3Link()
     m3lost = false;
     tgtLastBcnMs = 0;                                        // beacon watch is armed by the first beacon of this link
     lastRxDataMs = t0;
-    tgtRssi = 0;
+    tgtRssi = tgtCapRssi;
     wifiState("connected", "");
     wifiLink();
     if (njState == ITL_NATIVE_CONNECTING) njState = ITL_NATIVE_UP;   // the join the Family asked for (before its link callback)
